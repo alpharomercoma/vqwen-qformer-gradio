@@ -1,7 +1,8 @@
 gradio>=6.0,<7
+spaces>=0.30.0
 huggingface_hub>=0.25,<1.0
 audioop-lts; python_version >= "3.13"
-torch>=2.3.0
+torch>=2.8.0  # ZeroGPU supports torch 2.8.0+ (installs the CUDA build on the Space)
 transformers>=4.57.0
 accelerate>=0.33.0
 safetensors>=0.4.3

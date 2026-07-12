@@ -5,10 +5,17 @@ classifies it as sludge vs non-sludge using the VQwen-QFormer v2 model
 (BLIP-2 vision + Q-Former + frozen Linear projector + Qwen3-4B LoRA, with
 the audio transcript concatenated into the prompt).
 
-CPU-friendly: weights load in bfloat16; generation uses greedy decoding
-with a tiny token budget for the yes/no prompt; Whisper is lazy-loaded on
-first call to keep Space cold-start under HF's health-check budget;
-deeper analysis (layout + description) is opt-in.
+Runs on Hugging Face ZeroGPU: the heavy `analyze` entrypoint is wrapped in
+`@spaces.GPU`, which requests an NVIDIA RTX Pro 6000 (Blackwell) slice on
+demand and releases it when the call returns. Weights load in bfloat16 and
+are placed on `cuda` at import time (ZeroGPU's CUDA-emulation mode makes this
+work in the main process, and startup placement is the efficient path);
+generation uses greedy decoding with a tiny token budget for the yes/no
+prompt; Whisper is lazy-loaded on first call to keep Space cold-start under
+HF's health-check budget; deeper analysis (layout + description) is opt-in.
+
+Falls back cleanly to CPU when no GPU is present (e.g. local dev): the
+`@spaces.GPU` decorator is a no-op off ZeroGPU, and a smaller Whisper is used.
 """
 
 from __future__ import annotations
@@ -24,12 +31,20 @@ import cv2
 import gradio as gr
 import imageio.v3 as iio
 import numpy as np
+import spaces  # noqa: F401  (registers ZeroGPU + enables torch CUDA emulation; must precede torch)
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Blip2ForConditionalGeneration, pipeline
 
 MODEL_ID = "alpharomercoma/vqwen-qformer-tiktok-v2"
-ASR_MODEL_ID = "openai/whisper-base"  # 74M params, ~290 MB; CPU-friendly.
+# On GPU we use Whisper-V3-Turbo — the exact ASR model the v2 classifier was
+# trained against — so inference transcripts match training conditions. On CPU
+# (local dev) we fall back to the 74M whisper-base to keep latency tolerable.
+ASR_MODEL_ID = (
+    "openai/whisper-large-v3-turbo"
+    if torch.cuda.is_available()
+    else "openai/whisper-base"
+)
 MAX_FRAMES = 3
 MAX_TRANSCRIPT_CHARS = 600  # mirrors training-time truncation in vqwen-qformer/scripts/12_build_tiktok_convs_v2.py
 
@@ -81,8 +96,9 @@ print("[startup] model ready")
 
 
 # Whisper is lazy-loaded on first call so the Space's cold-start stays under
-# Hugging Face's ~30s health-check budget. Cost: first analyze() pays the
-# ~10s ASR weight load once; subsequent calls reuse the loaded pipeline.
+# Hugging Face's ~30s health-check budget. Cost: the first analyze() pays the
+# one-time ASR weight load (a few seconds; more for whisper-large-v3-turbo on
+# GPU) inside its GPU slot; subsequent calls reuse the loaded pipeline.
 _ASR = None
 
 
@@ -90,10 +106,15 @@ def _get_asr():
     global _ASR
     if _ASR is None:
         print(f"[asr] loading {ASR_MODEL_ID} (first call only)...")
+        # Lazy-loaded inside the @spaces.GPU call, so a real GPU is available
+        # here: place the pipeline on cuda (device=0) in bfloat16. Off ZeroGPU
+        # this resolves to CPU (device=-1) automatically.
+        on_gpu = torch.cuda.is_available()
         _ASR = pipeline(
             "automatic-speech-recognition",
             model=ASR_MODEL_ID,
-            device=-1,  # CPU
+            device=0 if on_gpu else -1,
+            torch_dtype=DTYPE if on_gpu else None,
         )
         print("[asr] ready")
     return _ASR
@@ -272,6 +293,18 @@ def _sample_frames(video_path: str, n_frames: int) -> List[Tuple[int, float, Ima
     )
 
 
+def _gpu_duration(video_path=None, n_frames=1, deep=False, progress=None) -> int:
+    """Estimate the GPU seconds a run needs so ZeroGPU can size the allocation.
+    Short jobs keep higher queue priority; deep / multi-frame runs get head-room.
+    The base budget also covers the one-time Whisper-Turbo load on the first call
+    and CPU-side work (ffmpeg audio extraction, frame decoding) done while the
+    slot is held."""
+    frames = max(1, min(int(n_frames or 1), MAX_FRAMES))
+    per_frame = 25 if deep else 10  # extra layout+description generations when deep
+    return 45 + per_frame * frames  # 55s (1 frame) .. 120s (3 frames, deep)
+
+
+@spaces.GPU(duration=_gpu_duration)
 def analyze(video_path: str | None, n_frames: int, deep: bool, progress=gr.Progress()):
     if not video_path:
         raise gr.Error("Please upload a video first.")
@@ -428,7 +461,8 @@ with gr.Blocks(title="VQwen-QFormer · Sludge Detector") as demo:
           a frame, and ask <code>vqwen-qformer-tiktok-v2</code> whether the
           clip is internet brain-rot sludge — multiple unrelated streams
           playing at once — or a single coherent scene.
-          <br><b>Expect ~3-5 minutes per video on the free CPU tier.</b></p>
+          <br><b>Runs on ZeroGPU — typically ~15-40s per video, plus a brief
+          GPU queue.</b></p>
         </div>
         """
     )
@@ -439,12 +473,12 @@ with gr.Blocks(title="VQwen-QFormer · Sludge Detector") as demo:
             n_frames = gr.Slider(
                 minimum=1, maximum=MAX_FRAMES, step=1, value=1,
                 label="Frames to sample",
-                info="More frames = more reliable vote, but each frame adds ~30-90s on CPU.",
+                info="More frames = more reliable vote; each adds a few seconds on ZeroGPU.",
             )
             deep = gr.Checkbox(
                 label="Deep analysis (layout + description per frame)",
                 value=False,
-                info="Adds two extra generations per frame. Expect many minutes on CPU.",
+                info="Adds two extra generations per frame. Still seconds-scale on ZeroGPU.",
             )
             run_btn = gr.Button("Analyze", variant="primary", size="lg")
 
@@ -475,8 +509,8 @@ with gr.Blocks(title="VQwen-QFormer · Sludge Detector") as demo:
         · EVA-CLIP-G/14 + Q-Former + frozen Linear projector + Qwen3-4B (LoRA merged) ·
         Audio transcription: <a href="https://huggingface.co/{ASR_MODEL_ID}" target="_blank"><code>{ASR_MODEL_ID}</code></a> ·
         Running on <b>{DEVICE.upper()}</b> in {str(DTYPE).split('.')[-1]}.
-        End-to-end on free CPU: ~3-5 min per video (audio + 1 frame × ~30-90s of generation).
-        For snappier inference, <a href="https://huggingface.co/spaces/alpharomercoma/vqwen-qformer/discussions" target="_blank">duplicate this Space</a> and select <b>ZeroGPU</b> hardware.
+        End-to-end on <b>ZeroGPU</b>: typically ~15-40s per video (audio + frame sampling + generation), plus a short GPU queue.
+        GPU is requested on demand per request via <code>@spaces.GPU</code> and released when the run finishes.
         </small>
         """
     )
